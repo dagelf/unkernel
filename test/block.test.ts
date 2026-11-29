@@ -17,7 +17,7 @@ import { CowDisk, HttpBase, SparseBase, ZeroBase, type BlockDevice, type DiskBas
 import { snapshotDiskMismatch } from "../js/core/snapshot.ts";
 import { decodeKwsparse, encodeKwsparse, readKwsparse } from "../js/core/kwsparse.ts";
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
-import { FileDisk, createImageFromKwsparse } from "../js/node/disk.ts";
+import { FileBase, FileDisk, createImageFromKwsparse } from "../js/node/disk.ts";
 
 const B = 4096;
 
@@ -266,6 +266,22 @@ test("flushes are chained: an empty flush waits for the save in flight", async (
 	assert.ok(f1done && f2done);
 });
 
+test("discard survives replacement of a block during its first save", async () => {
+	const { d, store } = await openDisk();
+	await wr(d, 0, fill(1));
+	store.holdSaves = true;
+	const seal = d.snapshotSeal(); // takes the block synchronously
+	await wr(d, 0, fill(2));
+	await d.discard(0, B);
+	store.holdSaves = false;
+	store.releaseSave();
+	await seal.done;
+	assert.equal((await rd(d, 0, B))[0], 0);
+	await d.flush();
+	const reopened = await new CowDisk(d.base, { store }).open();
+	assert.deepEqual(await rd(reopened, 0, B), fill(0));
+});
+
 test("a block written during its save keeps the newer data (frozen buffers)", async () => {
 	const { d, store } = await openDisk();
 	await wr(d, 0, fill(1));
@@ -346,6 +362,11 @@ test("kwsparse round trip (zero blocks dropped, gzip, validation)", async () => 
 	bad[0] = 0;
 	assert.throws(() => decodeKwsparse(bad), /magic/);
 	assert.throws(() => decodeKwsparse(raw.subarray(0, raw.length - 1)), /expected/);
+	const oversized = raw.slice();
+	new DataView(oversized.buffer).setBigUint64(8, (1n << 53n) + 1n, true);
+	assert.throws(() => decodeKwsparse(oversized), /image size/);
+	assert.throws(() => encodeKwsparse({ size: -1, blocks: [] }), /image size/);
+	assert.throws(() => encodeKwsparse({ size: B, blockSize: 2 ** 32 + B, blocks: [] }), /block size/);
 	assert.throws(() => encodeKwsparse({ size: 2 * B, blocks: [[5, rnd(1)]] }), /bad block index/);
 	const base = SparseBase.fromKwsparse(img);
 	assert.deepEqual(base.read(7 * B, B), rnd(7));
@@ -415,6 +436,32 @@ test("FileDisk: sizes of 4 GiB and more, flush counting; createImageFromKwsparse
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("sparse image import and file-backed reads finish short transfers", async (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-short-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "disk.img");
+	const data = fill(5);
+	const tpl = encodeKwsparse({ size: 2 * B, blocks: [[1, data]] });
+	const write = fs.writeSync;
+	t.mock.method(fs, "writeSync", (fd: number, buf: Uint8Array, at: number, len: number, pos: number) =>
+		write(fd, buf, at, Math.min(509, len), pos));
+	await createImageFromKwsparse(file, tpl);
+	assert.deepEqual(fs.readFileSync(file).subarray(B), Buffer.from(data));
+	const read = fs.readSync;
+	t.mock.method(fs, "readSync", (fd: number, buf: Uint8Array, at: number, len: number, pos: number) =>
+		read(fd, buf, at, Math.min(509, len), pos));
+	const base = new FileBase(file);
+	try {
+		assert.deepEqual(base.read(B, B), data);
+	} finally {
+		base.close();
+	}
+	t.mock.method(fs, "writeSync", () => 0);
+	const stalled = path.join(dir, "stalled.img");
+	await assert.rejects(createImageFromKwsparse(stalled, tpl), /no progress/);
+	assert.equal(fs.existsSync(stalled), false);
 });
 
 // ---------------------------------------------------------------------------
@@ -521,6 +568,20 @@ test("snapshots: FileDisk keeps its write generation in a sidecar file once a sn
 		const s1 = d.snapshotSeal().state;
 		const side = () => JSON.parse(fs.readFileSync(`${file}.kwsnap`, "utf8")) as { uid: string; gen: number };
 		assert.deepEqual(side(), { uid: d.uid, gen: 1 });
+		// Fail the metadata write twice, then let the same write succeed.
+		fs.renameSync(d.sidecar, d.sidecar + ".saved");
+		fs.mkdirSync(d.sidecar);
+		try {
+			assert.throws(() => new FileDisk(file), /EISDIR/);
+			for (let i = 0; i < 2; i++) {
+				assert.throws(() => d.write(B, [fill(2)]), /EISDIR/);
+				assert.equal(d.snapshotState().gen, s1.gen);
+				assert.equal(fs.readFileSync(file)[B], 0);
+			}
+		} finally {
+			fs.rmdirSync(d.sidecar);
+			fs.renameSync(d.sidecar + ".saved", d.sidecar);
+		}
 		d.write(B, [fill(2)]);
 		assert.equal(side().gen, 2, "stored before the data, on the first write after the seal");
 		d.write(2 * B, [fill(3)]);
@@ -559,6 +620,38 @@ test("snapshots: FileDisk keeps its write generation in a sidecar file once a sn
 // HttpBase read-ahead (HttpBaseOptions.readAhead), against a local server
 // that answers single Range requests from a pattern image and records them.
 const KiB = 1024, CS = 256 * KiB;
+
+test("HttpBase verifies the returned byte interval and validator before caching a chunk", async (t) => {
+	let range = "bytes 4-7/10", length = 4, etag: string | undefined = '"disk"';
+	t.mock.method(globalThis, "fetch", async () => new Response(fill(7, length), {
+		status: 206, headers: { "content-range": range, ...(etag && { etag }) },
+	}));
+	const open = () => HttpBase.open("https://example.invalid/disk", { chunkSize: 4, readAhead: false, strict: true });
+	await assert.rejects(open, /range/i); // chunk zero requested
+	range = "bytes 0-3/10";
+	length = 3;
+	await assert.rejects(open, /range/i);
+	length = 4;
+	const disk = await open();
+	await assert.rejects(async () => disk.read(4, 4), /range/i); // offset zero returned again
+	range = "bytes 4-7/10";
+	etag = undefined;
+	await assert.rejects(async () => disk.read(4, 4), /validator|changed/i);
+	etag = '"disk"';
+	assert.deepEqual(await disk.read(4, 4), fill(7, 4));
+	range = "bytes 8-9/10";
+	length = 2;
+	assert.deepEqual(await disk.read(8, 2), fill(7, 2));
+	range = "bytes 0-3/10";
+	length = 4;
+	const fetching = await HttpBase.open("https://example.invalid/disk", {
+		chunkSize: 4, prefetch: 8, readAhead: false, log: () => {},
+	});
+	await settled(fetching);
+	assert.equal(fetching.chunks.has(1), false, "prefetch discarded the misplaced chunk");
+	range = "bytes 4-7/10";
+	assert.deepEqual(await fetching.read(4, 4), fill(7, 4));
+});
 
 async function rangeServer(size: number, { fail, hold }: { fail?: (start: number, end: number) => boolean; hold?: (start: number, end: number) => Promise<void> | undefined } = {}) {
 	const img = new Uint8Array(size);
@@ -693,6 +786,45 @@ test("readDistroHeader: a 136-byte header adds background; the 128-byte one has 
 	assert.equal(readDistroHeader(head(136, 72 * MiB, 3 * MiB, 99 * MiB))?.background, 72 * MiB);   // capped at the size
 	assert.equal(readDistroHeader(head(136, 72 * MiB, 3 * MiB, 2 * MiB))?.background, 0);   // not past the prefetch: none
 	assert.equal(readDistroHeader(head(136, 72 * MiB, 3 * MiB, 20 * MiB).subarray(0, 128))?.background, 0);
+});
+
+test("HttpBase background arms its idle deadline only after the first read settles", async (t) => {
+	const pending = deferred<Response>();
+	const reply = (range: string) => new Response(fill(7, 4), { status: 206, headers: { "content-range": range } });
+	const fetch = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+		const range = new Headers(init.headers).get("range");
+		if (range === "bytes=0-3") return reply("bytes 0-3/12");
+		if (range === "bytes=8-11") return pending.promise;
+		return reply("bytes 4-7/12");
+	});
+	let now = 0;
+	t.mock.method(performance, "now", () => now);
+	const timers: Array<{ run: () => void; ms: number }> = [];
+	t.mock.method(globalThis, "setTimeout", (run: () => void, ms: number) => {
+		timers.push({ run, ms });
+		return 1;
+	});
+	const disk = await HttpBase.open("https://example.invalid/disk", { chunkSize: 4, prefetch: false, background: 8, readAhead: false });
+	assert.equal(timers.length, 0);
+	const reading = disk.read(8, 4);
+	await Promise.resolve();
+	await Promise.resolve();
+	assert.equal(timers.length, 0);
+	pending.resolve(reply("bytes 8-11/12"));
+	await reading;
+	assert.deepEqual(timers.map((t) => t.ms), [1000]);
+	now = 900;
+	await disk.read(0, 1);
+	now = 1000;
+	timers.shift()!.run();
+	await Promise.resolve();
+	assert.deepEqual(timers.map((t) => t.ms), [900]);
+	assert.equal(fetch.mock.callCount(), 2);
+	now = 1900;
+	timers.shift()!.run();
+	await Promise.resolve();
+	assert.equal(fetch.mock.callCount(), 3);
+	await settled(disk);
 });
 
 test("HttpBase background: once the image was read and the boot is quiet, [prefetch, background) comes in sequential pieces; reads in it need no request", async () => {

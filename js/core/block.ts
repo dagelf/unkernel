@@ -788,8 +788,8 @@ export class CowDisk implements BlockDevice {
 	/** Block b becomes all zeros. */
 	#zero(b: number): void {
 		this.#dropAhead(b);
-		const cur = this.mem.get(b);
-		if (this.base.zero && !this.stored.has(b) && !(cur && this.frozen.has(cur))) {
+		// An earlier version of a resident block may still be on its way to the store.
+		if (this.base.zero && !this.stored.has(b) && !(this.saving && this.mem.has(b))) {
 			// Already zeros in the base and not being saved: nothing to store or delete.
 			this.mem.delete(b);
 			this.dirty.delete(b);
@@ -998,11 +998,16 @@ export interface DistroHeader {
 
 const HEADER_MAGIC = "KWDISTRO";
 
-/** The total size in a 206 response's Content-Range. */
-const totalOf = (r: Response): number | undefined => {
-	const m = /\/(\d+)\s*$/.exec(r.headers.get("content-range") ?? "");
-	return m ? Number(m[1]) : undefined;
-};
+/** Check a response to a request for [start, end), allowing the last chunk to end at EOF. */
+function rangeSize(r: Response, start: number, end: number, url: string): number {
+	const header = r.headers.get("content-range");
+	const m = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(header ?? "");
+	const size = Number(m?.[3]);
+	if (r.status === 206 && m && Number.isSafeInteger(size) && size > start &&
+		Number(m[1]) === start && Number(m[2]) === Math.min(end, size) - 1) return size;
+	void r.body?.cancel().catch(() => {});
+	throw new Error(`${url}: range ${start}-${end - 1}: HTTP ${r.status}, Content-Range ${header ?? "missing"}`);
+}
 
 /** The distro header at offset 0 of an image, or null (none, another version, or another size than `size`). */
 export function readDistroHeader(head: Uint8Array, size?: number): DistroHeader | null {
@@ -1097,8 +1102,8 @@ export class HttpBase implements DiskBase {
 	chunks: Map<number, Uint8Array> = new Map();
 	/** Chunk index -> fetch in flight (a prefetched chunk: until its bytes arrived). */
 	pending: Map<number, Promise<void>> = new Map();
-	/** read() calls so far (the background tier waits for the first, then for a second without one). */
-	#reads = 0;
+	/** Wakes the background tier on a read or when the last requested chunk settles. */
+	#onActivity?: () => void;
 	stats: HttpBaseStats = {
 		requests: 0, bytes: 0, lazyRequests: 0, prefetch: 0, prefetchBytes: 0, prefetchState: "none",
 		background: 0, backgroundBytes: 0, backgroundState: "none", aheadRequests: 0, aheadBytes: 0,
@@ -1119,17 +1124,12 @@ export class HttpBase implements DiskBase {
 		// The one request that asks the server (a cached copy is revalidated):
 		// its validator is what every later, cached response is held to.
 		const r = await fetch(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: "no-cache" });
-		if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
-		const cr = r.headers.get("content-range");
-		const m = cr && /\/(\d+)\s*$/.exec(cr);
-		if (r.status !== 206 || !m) {
-			void r.body?.cancel().catch(() => {});
-			throw new Error(`${url}: server does not support Range requests`);
-		}
+		const size = rangeSize(r, 0, chunkSize, url);
 		const head = new Uint8Array(await r.arrayBuffer());
+		if (head.length !== Math.min(chunkSize, size)) throw new Error(`${url}: wrong length for initial range`);
 		const b = new HttpBase();
 		b.url = url;
-		b.size = Number(m[1]);
+		b.size = size;
 		if (log) b.log = log;
 		const validator = r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
 		b.identity = `${url} ${b.size} ${validator}`;
@@ -1140,14 +1140,7 @@ export class HttpBase implements DiskBase {
 		b.#aheadMax = readAhead ? Math.max(1, Math.floor(readAhead / chunkSize)) : 0;
 		b.stats.requests++;
 		b.stats.bytes += head.length;
-		if (head.length === Math.min(chunkSize, b.size)) {
-			let c0 = head;
-			if (c0.length < chunkSize) {
-				c0 = new Uint8Array(chunkSize);
-				c0.set(head);
-			}
-			b.chunks.set(0, c0);
-		}
+		b.#put(0, head);
 		b.header = readDistroHeader(head, b.size);
 		const n = prefetch === false ? 0 : Math.min(b.size, Math.max(0, prefetch ?? b.header?.prefetch ?? 0));
 		const boot = n > 0 ? b.#prefetch(n, validator) : Promise.resolve();
@@ -1158,7 +1151,7 @@ export class HttpBase implements DiskBase {
 	}
 
 	read(off: number, len: number): MaybePromise<Uint8Array> {
-		this.#reads++;
+		this.#onActivity?.();
 		const cs = this.chunkSize;
 		const c0 = Math.floor(off / cs), c1 = Math.floor((off + len - 1) / cs);
 		const waits: Promise<void>[] = [];
@@ -1200,7 +1193,7 @@ export class HttpBase implements DiskBase {
 	/** Check a response against the image open() saw: its size (`total`, if known) and, if given, its validator. */
 	#check(r: Response, total: number | undefined, what: string, validator: string | null = this.validator): void {
 		const v = r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
-		if ((total === undefined || total === this.size) && !(validator && v && v !== validator)) return;
+		if ((total === undefined || total === this.size) && (!validator || v === validator)) return;
 		void r.body?.cancel().catch(() => {});
 		throw new Error(`${this.url}: ${what}: the image changed since it was opened (size ${total ?? "?"}, ${v || "no validator"}; opened as ${this.size}, ${validator || "no validator"})`);
 	}
@@ -1288,6 +1281,7 @@ export class HttpBase implements DiskBase {
 			if (!s) return;
 			settle.delete(c);
 			if (this.pending.get(c) === s.p) this.pending.delete(c);
+			if (!this.pending.size) this.#onActivity?.();
 			if (err === undefined || ahead) s.ok();
 			else s.fail(err);
 		};
@@ -1298,9 +1292,7 @@ export class HttpBase implements DiskBase {
 			if (ahead) this.stats.aheadRequests++;
 			else this.stats.lazyRequests++;
 			const r = await this.#get({ range: `bytes=${start}-${end - 1}` }, (r) => {
-				if (r.status !== 206) throw new Error(`${this.url}: ${what}: HTTP ${r.status}`);
-				if (this.validator !== null || this.#seen)
-					this.#check(r, totalOf(r) ?? -1, what, this.validator ?? this.#seen);
+				this.#check(r, rangeSize(r, start, end, this.url), what, this.validator ?? this.#seen);
 			});
 			if (!r.body) throw new Error(`${this.url}: ${what}: no response body`);
 			reader = r.body.getReader();
@@ -1377,14 +1369,23 @@ export class HttpBase implements DiskBase {
 			this.stats.backgroundState = "skipped";
 			return;
 		}
-		await boot;
-		const nap = (ms: number) => new Promise<void>((r) => (setTimeout(r, ms) as unknown as { unref?: () => void }).unref?.());
-		while (!this.#reads) await nap(250);
-		for (let seen = this.stats.requests + this.#reads, quiet = 0; quiet < 1000;) {
-			await nap(250);
-			const now = this.stats.requests + this.#reads;
-			if (now !== seen || this.pending.size) { seen = now; quiet = 0; } else quiet += 250;
+		const firstRead = new Promise<void>((resolve) => { this.#onActivity = resolve; });
+		await Promise.all([boot, firstRead]);
+		let lastActivity = performance.now();
+		this.#onActivity = () => { lastActivity = performance.now(); };
+		for (;;) {
+			if (this.pending.size) {
+				await Promise.allSettled(this.pending.values());
+				continue;
+			}
+			const remaining = lastActivity + 1000 - performance.now();
+			if (remaining <= 0) break;
+			await new Promise<void>((resolve) => {
+				const timer = setTimeout(resolve, Math.ceil(remaining));
+				(timer as { unref?: () => void }).unref?.();
+			});
 		}
+		this.#onActivity = undefined;
 		this.stats.backgroundState = "running";
 		const piece = this.maxChunks * this.chunkSize;
 		try {
@@ -1439,8 +1440,7 @@ export class HttpBase implements DiskBase {
 					const len = r.headers.get("content-encoding") ? null : r.headers.get("content-length");
 					this.#check(r, len === null ? undefined : Number(len), "GET", validator);
 				} else {
-					if (r.status !== 206) throw new Error(`HTTP ${r.status}`);
-					this.#check(r, totalOf(r) ?? -1, `${what} ${from}-${to - 1}`, validator);
+					this.#check(r, rangeSize(r, from, to, this.url), `${what} ${from}-${to - 1}`, validator);
 				}
 			});
 			if (!r.body) throw new Error("no response body");
