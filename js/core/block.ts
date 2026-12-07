@@ -998,7 +998,11 @@ export interface DistroHeader {
 
 const HEADER_MAGIC = "KWDISTRO";
 
-/** Check a response to a request for [start, end), allowing the last chunk to end at EOF. */
+/**
+ * The total size in a 206 response to a Range request for [start, end),
+ * after checking that its Content-Range is that interval (cut at the end of
+ * the image), so that no other part of the image is kept as this one.
+ */
 function rangeSize(r: Response, start: number, end: number, url: string): number {
 	const header = r.headers.get("content-range");
 	const m = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(header ?? "");
@@ -1124,9 +1128,13 @@ export class HttpBase implements DiskBase {
 		// The one request that asks the server (a cached copy is revalidated):
 		// its validator is what every later, cached response is held to.
 		const r = await fetch(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: "no-cache" });
+		if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+		if (r.status !== 206) {
+			void r.body?.cancel().catch(() => {});
+			throw new Error(`${url}: server does not support Range requests`);
+		}
 		const size = rangeSize(r, 0, chunkSize, url);
 		const head = new Uint8Array(await r.arrayBuffer());
-		if (head.length !== Math.min(chunkSize, size)) throw new Error(`${url}: wrong length for initial range`);
 		const b = new HttpBase();
 		b.url = url;
 		b.size = size;
@@ -1140,7 +1148,8 @@ export class HttpBase implements DiskBase {
 		b.#aheadMax = readAhead ? Math.max(1, Math.floor(readAhead / chunkSize)) : 0;
 		b.stats.requests++;
 		b.stats.bytes += head.length;
-		b.#put(0, head);
+		// A body of another length than its Content-Range is not kept (read again lazily).
+		if (head.length === Math.min(chunkSize, b.size)) b.#put(0, head);
 		b.header = readDistroHeader(head, b.size);
 		const n = prefetch === false ? 0 : Math.min(b.size, Math.max(0, prefetch ?? b.header?.prefetch ?? 0));
 		const boot = n > 0 ? b.#prefetch(n, validator) : Promise.resolve();
@@ -1193,7 +1202,7 @@ export class HttpBase implements DiskBase {
 	/** Check a response against the image open() saw: its size (`total`, if known) and, if given, its validator. */
 	#check(r: Response, total: number | undefined, what: string, validator: string | null = this.validator): void {
 		const v = r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
-		if ((total === undefined || total === this.size) && (!validator || v === validator)) return;
+		if ((total === undefined || total === this.size) && !(validator && v && v !== validator)) return;
 		void r.body?.cancel().catch(() => {});
 		throw new Error(`${this.url}: ${what}: the image changed since it was opened (size ${total ?? "?"}, ${v || "no validator"}; opened as ${this.size}, ${validator || "no validator"})`);
 	}
