@@ -525,7 +525,9 @@ test("snapshots: FileDisk keeps its write generation in a sidecar file once a sn
 		fs.renameSync(d.sidecar, d.sidecar + ".saved");
 		fs.mkdirSync(d.sidecar);
 		try {
-			assert.throws(() => new FileDisk(file), /EISDIR/);
+			const other = new FileDisk(file); // an unreadable sidecar: no identity, as before
+			assert.equal(other.uid, undefined);
+			other.close();
 			for (let i = 0; i < 2; i++) {
 				assert.throws(() => d.write(B, [fill(2)]), /EISDIR/);
 				assert.equal(d.snapshotState().gen, s1.gen);

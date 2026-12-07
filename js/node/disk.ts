@@ -54,13 +54,7 @@ export class FileDisk implements BlockDevice {
 					this.uid = j.uid;
 					this.gen = j.gen as number;
 				}
-			} catch (e) {
-				// A missing or torn sidecar gets a fresh identity at the next seal.
-				if (!(e instanceof SyntaxError) && (e as NodeJS.ErrnoException).code !== "ENOENT") {
-					fs.closeSync(this.fd);
-					throw e;
-				}
-			}
+			} catch {} // none (never in a snapshot), or unreadable: a new uid at the next snapshot
 		}
 	}
 
